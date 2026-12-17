@@ -23,6 +23,7 @@ from email.message import EmailMessage, Message
 from email.parser import BytesParser
 from email.utils import parseaddr, parsedate_to_datetime
 from html import unescape
+from itertools import chain
 from logging import DEBUG, Filter, LogRecord, getLogger as get_standard_logger
 
 from bs4 import BeautifulSoup
@@ -1055,17 +1056,25 @@ def _extract_inner_email(
     email_id: str | None,
     *,
     cofense_message: EmailMessage | None = None,
-) -> tuple[EmailData, FindingEmailReporter, bytes] | None:
+) -> tuple[EmailData, FindingEmailReporter, bytes, str | None] | None:
     """Extract the reported message and preserve the reporting email's metadata."""
+    candidates: Iterator[tuple[bytes, str | None]]
     if cofense_message is not None:
-        candidates = _cofense_eml_attachments(cofense_message)
+        candidates = chain(
+            ((content, None) for content in _cofense_eml_attachments(cofense_message)),
+            (
+                (att.content, att.filename)
+                for att in outer_parsed.attachments
+                if att.content and (att.filename or "").lower().endswith(".msg")
+            ),
+        )
     else:
         candidates = (
-            att.content
+            (att.content, None)
             for att in outer_parsed.attachments
             if att.content and _is_embedded_email_attachment(att.filename)
         )
-    for content in candidates:
+    for content, outlook_filename in candidates:
         try:
             inner_parsed = extract_email_data(
                 content, email_id, include_attachment_content=True
@@ -1105,7 +1114,7 @@ def _extract_inner_email(
         raw_email = content if cofense_message is not None else inner_parsed.raw_email
         if isinstance(raw_email, str):
             raw_email = raw_email.encode("utf-8")
-        return inner_parsed, reporter, raw_email
+        return inner_parsed, reporter, raw_email, outlook_filename
 
     return None
 
@@ -1320,25 +1329,27 @@ def _build_es_finding(
                             outer_parsed,
                             email_id,
                         )
-                inner = jmr_inner
-                if not is_jmr_wrapper:
+                if is_jmr_wrapper:
+                    inner = (*jmr_inner, None) if jmr_inner is not None else None
+                else:
                     inner = _extract_inner_email(
                         outer_parsed, email_id, cofense_message=cofense_message
                     )
                 if inner is not None:
-                    parsed, reporter, inner_raw = inner
-                    attachments = [
-                        FindingAttachment(
-                            file_name=f"{parsed.headers.subject or subject[:50]}.eml",
-                            data=inner_raw,
-                            is_raw_email=True,
-                        )
-                    ]
+                    parsed, reporter, inner_raw, outlook_filename = inner
+                    inner_attachment = FindingAttachment(
+                        file_name=outlook_filename
+                        or f"{parsed.headers.subject or subject[:50]}.eml",
+                        data=inner_raw,
+                        is_raw_email=outlook_filename is None,
+                    )
                     if cofense_message is not None:
-                        # The SDK selects the last successful raw email upload.
-                        attachments.insert(0, outer_email_attachment)
-                    elif jmr_inner is None:
-                        attachments.append(outer_email_attachment)
+                        # A usable .eml wins the preview. An Outlook file is evidence only.
+                        attachments.append(inner_attachment)
+                    elif jmr_inner is not None:
+                        attachments = [inner_attachment]
+                    else:
+                        attachments.insert(0, inner_attachment)
 
                     original_sender = (
                         _extract_address(parsed.headers.from_address) or ""

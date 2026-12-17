@@ -486,6 +486,51 @@ def test_on_es_poll_selects_cofense_original_for_preview(
             assert finding.email.headers["subject"] == "Report wrapper"
 
 
+@pytest.mark.parametrize(
+    "include_unusable_eml", [False, True], ids=["msg-only", "invalid-eml-and-msg"]
+)
+def test_on_es_poll_keeps_cofense_msg_body_and_wrapper_preview(
+    mocker, include_unusable_eml
+):
+    original_msg = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1Outlook MSG test payload"
+    original_body = "Original Outlook body"
+    report = _report_message()
+    if include_unusable_eml:
+        _attach_file(
+            report, b"Content-Type: text/plain\r\n\r\nNo message headers", "invalid.eml"
+        )
+    _attach_file(report, original_msg, "original.msg")
+    raw_report = report.as_bytes()
+
+    extract_email_data = app_module.extract_email_data
+
+    def parse_email(content, email_id, *, include_attachment_content):
+        if content == original_msg:
+            decoded = extract_email_data(
+                f"From: original@example.com\r\nSubject: Original Outlook message\r\n\r\n{original_body}",
+                email_id,
+            )
+            decoded.raw_email = original_msg.decode("utf-8", errors="replace")
+            return decoded
+        return extract_email_data(
+            content, email_id, include_attachment_content=include_attachment_content
+        )
+
+    mocker.patch.object(app_module, "extract_email_data", side_effect=parse_email)
+    finding = _es_poll_one(mocker, raw_report)
+
+    assert finding.email.headers["subject"] == "Original Outlook message"
+    assert finding.email.body == original_body
+    assert finding.email.reporter.from_ == "reporter@example.com"
+    assert finding.email.reporter.subject == "Report wrapper"
+    assert [att.data for att in finding.attachments if att.is_raw_email] == [raw_report]
+    [outlook_attachment] = [
+        att for att in finding.attachments if att.file_name == "original.msg"
+    ]
+    assert not outlook_attachment.is_raw_email
+    assert outlook_attachment.data == original_msg
+
+
 def test_on_es_poll_does_not_apply_cofense_handling_to_an_attached_report(mocker):
     reported_email = (
         b"From: original@example.com\r\nSubject: Reported email\r\n\r\nOriginal body"
